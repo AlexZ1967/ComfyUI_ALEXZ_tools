@@ -475,6 +475,17 @@ const FALLBACK_STYLES = `
 `;
 
 const UPDATE_PLANNER_STYLES = `
+    .alexz-update-backups {
+        font-size: 12px;
+        overflow-wrap: anywhere;
+        max-height: 35vh;
+        overflow-y: auto;
+        flex: 0 0 auto;
+    }
+    .alexz-update-backups summary { cursor: pointer; }
+    .alexz-update-backups select { max-width: 100%; }
+    .alexz-update-backups > div > div { border-top: 1px solid var(--border-color, #555); padding: 6px 0; }
+    .alexz-update-backups button { margin: 4px; }
     .alexz-update-planner {
         border: 1px solid var(--border-color, #555);
         border-radius: 6px;
@@ -498,6 +509,42 @@ const UPDATE_PLANNER_STYLES = `
         gap: 8px;
     }
     .alexz-update-summary > .alexz-update-planner { border: 0; padding: 0; flex-basis: 100%; }
+    .alexz-update-summary.alexz-waiting-shutdown {
+        border: 2px solid #efa83a;
+        background: #352819;
+        color: #fff3dc;
+        line-height: 1.45;
+    }
+    .alexz-waiting-shutdown .alexz-update-planner-summary {
+        color: #ffd178;
+        font-size: 14px;
+        font-weight: 700;
+    }
+    .alexz-waiting-shutdown .alexz-update-planner { min-width: 0; }
+    .alexz-waiting-shutdown ol { padding-left: 20px; margin: 0; list-style: decimal; }
+    .alexz-waiting-shutdown li { margin-bottom: 6px; }
+    .alexz-waiting-shutdown code {
+        display: block;
+        padding: 6px;
+        margin-top: 4px;
+        background: #191714;
+        color: #fff;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        user-select: all;
+    }
+    .alexz-waiting-shutdown .alexz-update-planner-actions button { white-space: normal; }
+    .alexz-version-conflict {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        line-height: 1.5;
+        border-left: 3px solid #efa83a;
+        padding: 6px 9px;
+        margin: 6px 0;
+        user-select: text;
+        cursor: text;
+    }
+    .alexz-version-conflict::first-line { font-weight: bold; }
     .alexz-update-details-button { flex-shrink: 0; }
     .alexz-update-planner details { margin-top: 6px; }
     .alexz-update-planner summary { cursor: pointer; overflow-wrap: anywhere; }

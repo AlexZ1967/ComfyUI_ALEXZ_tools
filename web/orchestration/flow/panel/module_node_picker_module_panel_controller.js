@@ -105,10 +105,7 @@ export function createModuleNodePickerModulePanelController(context = {}) {
             info,
             selectedModule,
             nodeCount,
-            isModuleUpdated:
-                Boolean(updatedModulesSession?.has?.(selectedModule))
-                || Boolean(info?.updated_between_runs)
-                || Boolean(info?.new_module_between_runs),
+            isModuleUpdated: Boolean(updatedModulesSession?.has?.(selectedModule)),
             actionBusy: getActionBusy(),
             inlineStatus: getInlineStatus(selectedModule),
             fmtDate,

@@ -20,6 +20,9 @@ async (page) => {
     let checked = false;
     let checkingPolls = 0;
     let execution = null;
+    const clones = { policy: "keep_last", items: [
+        { id: "a".repeat(32), modules: ["Fixture"], phase: "error", timestamp: 1700000000, bytes: 2 ** 30 },
+    ] };
     const restartRequired = [];
     const errors = [];
     const onError = error => { if (/ALEXZ_tools|module_updates|module_node_picker/i.test(error.stack || error.message)) errors.push(error.message); };
@@ -29,6 +32,15 @@ async (page) => {
         const path = new URL(request.url()).pathname;
         const fulfill = payload => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(payload) });
         if (path.endsWith("/module_acknowledge_all")) return fulfill({ status: "ok" });
+        if (path.endsWith("/update_plan_backups")) {
+            if (request.method() === "GET") return fulfill(clones);
+            const input = request.postDataJSON();
+            require(input.confirmed === true, "Missing backup confirmation");
+            if (input.action === "policy" && input.policy === "manual") clones.policy = input.policy;
+            else if (input.action === "delete" && input.id === clones.items[0]?.id) clones.items.pop();
+            else throw new Error("Unexpected backup operation");
+            return fulfill({ status: "ok" });
+        }
         if (/\/update_plan_(status|check|apply|cancel)$/.test(path)) {
             report.mockedRequests.push({ path, method: request.method() });
             if (path.endsWith("_check")) {
@@ -37,8 +49,14 @@ async (page) => {
             }
             if (path.endsWith("_apply")) {
                 const input = request.postDataJSON();
-                require(input.plan_id === plan.id && input.confirmed === true && input.mode === "checked"
-                    && (!input.module || ["ComfyUI_ALEXZ_tools", "comfyui-manager"].includes(input.module)), "Invalid checked update contract");
+                const checkedMode = input.mode === "checked"
+                    && (!input.module || ["ComfyUI_ALEXZ_tools", "comfyui-manager"].includes(input.module));
+                const reinstallMode = input.mode === "reinstall" && input.module === "AUN-ComfyUI-Nodes"
+                    && input.confirm_target === "replacement" && !input.confirm_replacements;
+                const compatibleMode = input.mode === "compatible" && input.module === "AUN-ComfyUI-Nodes"
+                    && input.confirm_target === "abc123" && !input.confirm_replacements;
+                require(input.plan_id === plan.id && input.confirmed === true && (checkedMode || reinstallMode || compatibleMode),
+                    "Invalid checked update contract");
                 report.mockedRequests.at(-1).module = input.module;
                 execution = { phase: "updating", message: "Private git output", directory: "fixture-only" };
                 return fulfill({ status: "queued", directory: "fixture-only" });
@@ -73,6 +91,33 @@ async (page) => {
     };
     try {
         await remount();
+        await check("Backup policy and confirmed clone removal", async () => {
+            const panel = picker.locator(".alexz-update-backups");
+            await panel.locator("summary").click();
+            const remove = panel.getByRole("button", { name: "Удалить резервную копию" });
+            await remove.click();
+            require(clones.items.length === 1, "Cancelled deletion reached backend");
+            await page.evaluate(() => { window.__alexzSmokeConfirm.accept = true; });
+            await panel.locator("select").selectOption("manual");
+            await panel.getByRole("button", { name: "Применить" }).click();
+            await remove.click();
+            await panel.getByText("Резервных копий нет.").waitFor();
+            require(clones.policy === "manual" && !clones.items.length, "Backup action failed");
+            await page.evaluate(() => { window.__alexzSmokeConfirm.accept = false; });
+            await panel.locator("summary").click();
+        });
+        await check("Verified and incomplete rollback notices", async () => {
+            execution = { phase: "error", message: "fixture", rollback: "verified", backup_retained: false };
+            await remount();
+            const summary = picker.locator(".alexz-update-planner-summary");
+            await summary.filter({ hasText: "Исходное состояние восстановлено и проверено" }).waitFor();
+            execution = { ...execution, rollback: "incomplete", backup_retained: true };
+            await remount();
+            await summary.filter({ hasText: "Откат не подтверждён" }).waitFor();
+            require((await summary.innerText()).includes("Копия Conda сохранена"), "Missing recovery warning");
+            execution = null;
+            await remount();
+        });
         await check("One refresh and one compact update action", async () => {
             require(await update.count() === 1 && await update.isHidden(), "Initial update action invalid");
             await refresh.click();
@@ -180,20 +225,103 @@ async (page) => {
             await currentSelects.nth(2).selectOption("ComfyUI_ALEXZ_tools");
             require(!(await picker.locator(".alexz-module-runtime-status").innerText()).includes("Требуется перезагрузка"), "Restart status survived a new server session");
         });
-        await check("Legacy cancellation and zero-batch disabled action", async () => {
+        await check("A newer target hides the previous success and requires explicit upgrade confirmation", async () => {
+            const item = plan.results.find(entry => entry.module === "ComfyUI_ALEXZ_tools");
+            item.status = "conditional";
+            item.target = "ccc";
+            item.replacements = [{ name: "pyjwt", before: "2.8.0", version: "2.10.1" }];
+            restartRequired.push(item.module);
+            execution = null;
+            await remount();
+            const selects = picker.locator(".alexz-mod-picker-selection-block select");
+            await selects.nth(0).selectOption("custom");
+            await selects.nth(2).selectOption(item.module);
+            const label = await selects.nth(2).locator("option[value='ComfyUI_ALEXZ_tools']").textContent();
+            require(label.includes("🟥") && !label.includes("✅"), "Conflicting update badges");
+            require(await update.isDisabled(), "Replacement leaked into batch");
+            await page.evaluate(() => { window.__alexzSmokeConfirm.accept = false; });
+            await picker.getByRole("button", { name: /Обновить с заменой пакетов/ }).click();
+            const message = await page.evaluate(() => window.__alexzSmokeConfirm.messages.at(-1));
+            require(message.includes("pyjwt: 2.8.0 → 2.10.1"), "Missing replacement versions");
+            restartRequired.length = 0;
+        });
+        await check("Conflict evidence and confirmed intermediate version", async () => {
+            const item = plan.results.find(entry => entry.module === "AUN-ComfyUI-Nodes");
+            Object.assign(item, { status: "risk", before: "previous", target: "latest",
+                conflict: { name: "pyjwt", installed: "2.8.0", required: ">=2.10.1", owner: "zhipuai",
+                    owner_version: "2.1.5", constraint: "<2.9", consumers: [], partial: false,
+                    imports: [{ path: "other/agent.py", line: 42, guarded: true }] },
+                compatible: { version: "0.7.11", target: "abc123" } });
+            await remount();
+            const selects = picker.locator(".alexz-mod-picker-selection-block select");
+            await selects.nth(0).selectOption("custom");
+            await selects.nth(2).selectOption(item.module);
+            const panel = picker.locator(".alexz-version-conflict");
+            await panel.waitFor({ state: "visible" });
+            const evidence = await panel.innerText();
+            require(["pyjwt", "zhipuai", "other/agent.py:42", "ImportError", "0.7.11"].every(
+                part => evidence.includes(part)), "Missing conflict details");
+            require(await update.isDisabled(), "Intermediate commit leaked into batch");
+            await page.evaluate(() => { window.__alexzSmokeConfirm.accept = true; });
+            await picker.getByRole("button", { name: "Обновить до совместимой версии", exact: true }).click();
+            await page.waitForFunction(() => document.querySelector(".alexz-mod-picker")?.inert);
+            item.before = item.compatible.target;
+            delete item.compatible;
+            execution = { ...execution, phase: "done" };
+            await page.waitForFunction(() => !document.querySelector(".alexz-mod-picker")?.inert);
+            require(await panel.isVisible(), "Latest conflict was hidden");
+            delete item.conflict;
+            execution = null;
+        });
+        await check("Reinstallation is individual and requires confirmation", async () => {
+            const item = plan.results.find(entry => entry.module === "AUN-ComfyUI-Nodes");
+            Object.assign(item, { status: "reinstall", history_changed: true, before: "previous", target: "replacement" });
+            await remount();
+            const selects = picker.locator(".alexz-mod-picker-selection-block select");
+            await selects.nth(0).selectOption("custom");
+            await selects.nth(2).selectOption(item.module);
+            require((await picker.innerText()).includes("История репозитория изменена"), "Missing history warning");
+            require(await update.isDisabled(), "Reinstall leaked into batch");
+            await page.evaluate(() => { window.__alexzSmokeConfirm.accept = false; });
+            await picker.getByRole("button", { name: "Переустановить модуль", exact: true }).click();
+            const message = await page.evaluate(() => window.__alexzSmokeConfirm.messages.at(-1));
+            require(message.includes("previous → replacement") && message.includes("резервной копии"), "Missing reinstall details");
+            require(message.includes("начнётся сразу"), "Missing immediate reinstall warning");
+            await page.evaluate(() => { window.__alexzSmokeConfirm.accept = true; });
+            await picker.getByRole("button", { name: "Переустановить модуль", exact: true }).click();
+            await page.waitForFunction(() => document.querySelector(".alexz-mod-picker")?.inert);
+            checked = false;
+            restartRequired.push(item.module);
+            execution = { ...execution, phase: "done", reinstalled_module: item.module };
+            await page.waitForFunction(() => document.querySelector(".alexz-update-planner-summary")
+                ?.textContent.includes("AUN-ComfyUI-Nodes переустановлен. Перезапустите ComfyUI."));
+            require(await picker.locator(".alexz-waiting-shutdown").count() === 0, "Unexpected shutdown request");
+            require(!await picker.evaluate(root => root.inert), "Picker still locked after reinstall");
+            restartRequired.length = 0;
+        });
+        await check("Shutdown instructions, cancellation and zero-batch disabled action", async () => {
             checked = false;
             execution = { phase: "waiting_for_shutdown", message: "Private legacy", directory: "fixture-only" };
             await remount();
+            const warning = picker.locator(".alexz-waiting-shutdown");
+            await warning.waitFor({ state: "visible" });
+            const instructions = await warning.innerText();
+            require(["остановите ComfyUI", "Ctrl+C", "терминале запуска", "[done]", "[error]"].every(
+                part => instructions.includes(part)), "Missing shutdown instructions");
+            require((await warning.locator("code").textContent()).includes("fixture-only/worker.log"), "Wrong log path");
+            require(await warning.getByRole("button", { name: "Копировать команду" }).isEnabled(), "Copy unavailable");
+            require(!await picker.evaluate(root => root.inert), "Shutdown instructions locked");
             await picker.getByRole("button", { name: "Отменить ожидающее обновление", exact: true }).click();
             await page.waitForFunction(() => document.querySelector(".alexz-update-planner-summary")?.textContent === "Обновление отменено.");
-            require((await picker.innerText()).includes("Обновление отменено"), "Legacy cancellation failed");
+            require((await picker.innerText()).includes("Обновление отменено"), "Cancellation failed");
+            require(await warning.count() === 0, "Stale shutdown warning");
             execution = null; checked = true; plan.batch_count = 0;
             await remount();
             require(await update.isVisible() && await update.isDisabled(), "Zero-batch button invalid");
         });
         await check("No real updates and no module errors", async () => {
             require(report.failures.length === 0 && errors.length === 0, [...report.failures, ...errors].join("\n"));
-            require(report.mockedRequests.filter(item => item.path.endsWith("_apply")).length === 3, "Wrong apply count");
+            require(report.mockedRequests.filter(item => item.path.endsWith("_apply")).length === 5, "Wrong apply count");
             require(report.mockedRequests.filter(item => item.path.endsWith("_check")).length === 1, "Duplicate check");
             require(!report.mockedRequests.some(item => item.path.endsWith("/module_refresh")), "Duplicate backend refresh");
         });

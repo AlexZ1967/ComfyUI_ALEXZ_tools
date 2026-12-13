@@ -19,10 +19,13 @@ from urllib.parse import urlsplit
 
 from packaging.utils import canonicalize_name
 
+from . import backups
 from .dependencies import Uncheckable, environment_snapshot, project_report
 from .executor import validate_plan, write_status
-from .planner import analyze_batch
+from .planner import analyze_batch, git
+from .resolution_cache import ResolutionCache
 
+ROUTE_BACKUPS = "/alexz_tools/update_plan_backups"
 ROUTE_STATUS = "/alexz_tools/update_plan_status"
 ROUTE_CHECK = "/alexz_tools/update_plan_check"
 ROUTE_APPLY = "/alexz_tools/update_plan_apply"
@@ -71,9 +74,12 @@ class UpdateService:
         self.finalize_tracking = finalize_tracking
         self.artifacts = project / ".alexz-updates"
         self.lock = threading.Lock()
+        self.resolutions = ResolutionCache()
+        self.active_checks = {}
         self.state = {"phase": "idle", "message": "Проверка ещё не запускалась", "plan": None}
         self.plan = None
         self.queued = False
+        self.maintaining = False
         self.server_session = uuid.uuid4().hex
         self.artifacts.mkdir(parents=True, exist_ok=True)
         self.session_path = self.artifacts / "server-session"
@@ -88,17 +94,42 @@ class UpdateService:
             except (OSError, ValueError, KeyError, TypeError):
                 pass
 
+    def manage_backups(self, payload: dict | None = None) -> dict:
+        """Reserve the updater while Conda removes a backup outside the event loop."""
+        with self.lock:
+            if self.maintaining or self.queued or self.state["phase"] == "checking":
+                raise Uncheckable("Дождитесь окончания проверки, обновления или очистки")
+            self.maintaining = True
+        try:
+            return backups.manage(self.artifacts, payload)
+        finally:
+            with self.lock:
+                self.maintaining = False
+
+    def activity(self, name: str, stage: str) -> None:
+        """Track the current stage and total elapsed time per active module."""
+        with self.lock:
+            if stage:
+                start = self.active_checks.get(name, (time.monotonic(), ""))[0]
+                self.active_checks[name] = (start, stage)
+            else:
+                self.active_checks.pop(name, None)
+
     def status(self) -> dict:
         """Return a detached public snapshot, including persistent worker progress."""
         with self.lock:
             result = copy.deepcopy(self.state)
+            if result["phase"] == "checking":
+                now = time.monotonic()
+                for name, (start, stage) in self.active_checks.items():
+                    result["message"] += f"\n⏳ {name} — {stage} ({int(now - start)} с)"
         execution = self.status_without_lock()
         if execution:
             result["execution"] = execution
             with self.lock:
                 if execution["phase"] in {"done", "error", "cancelled"}:
                     self.queued = False
-                    if execution["phase"] in {"done", "error"} and self.plan and self.plan["id"] == Path(execution["directory"]).name:
+                    if self.plan and self.plan["id"] == Path(execution["directory"]).name:
                         if execution["phase"] == "done":
                             try:
                                 self.advance_plan(Path(execution["directory"]))
@@ -116,18 +147,26 @@ class UpdateService:
             if execution["phase"] == "done":
                 try:
                     plan_path = Path(execution["directory"]) / "plan.json"
-                    session = json.loads(plan_path.read_text(encoding="utf-8")).get("server_session")
-                except (OSError, ValueError, TypeError):
+                    job = json.loads(plan_path.read_text(encoding="utf-8"))
+                    session = job.get("server_session")
+                    if job.get("reinstall") and session == self.server_session:
+                        execution["reinstalled_module"] = job["modules"][0]["module"]
+                except (OSError, ValueError, TypeError, KeyError, IndexError):
                     session = None
                 # После нового запуска код уже загружен: прежнее предложение restart не нужно.
                 if session and session != self.server_session:
                     result.pop("execution", None)
-        return {"status": "ok", **result, "updated_modules": self.successful_update_modules(),
+        updated = [] if result["phase"] == "checking" else self.successful_update_modules()
+        if result.get("plan"):
+            current = {item["module"]: item for item in result["plan"].get("results", [])}
+            updated = [name for name in updated if name not in current or current[name]["status"] == "up_to_date"]
+        return {"status": "ok", **result, "updated_modules": updated,
                 "restart_required_modules": self.successful_update_modules(current_session=True)}
 
     def successful_update_modules(self, *, current_session=False) -> list[str]:
-        """Recover successful module updates from local worker history without Git."""
+        """Recover completed jobs, matching their target against the installed commit."""
         modules = set()
+        heads = {}
         for path in self.artifacts.glob("*/status.json"):
             try:
                 status = json.loads(path.read_text(encoding="utf-8"))
@@ -138,14 +177,26 @@ class UpdateService:
                     continue
                 for item in plan["modules"]:
                     if item.get("before") and item.get("target") and item["before"] != item["target"]:
+                        if not current_session and item.get("path"):
+                            repo = Path(item["path"])
+                            if repo not in heads:
+                                try:
+                                    heads[repo] = git(repo, "rev-parse", "HEAD")
+                                except (Uncheckable, OSError, subprocess.TimeoutExpired):
+                                    heads[repo] = None
+                            if heads[repo] != item["target"]:
+                                continue
                         modules.add(item["module"])
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
                 continue
         return sorted(modules)
 
     def advance_plan(self, directory: Path) -> None:
         """Retain pending candidates and rebase pinned reports after a successful job."""
         execution = json.loads((directory / "plan.json").read_text(encoding="utf-8"))
+        if execution.get("replacements") or execution.get("reinstall"):
+            self.plan = None
+            return
         snapshot = environment_snapshot()
         if snapshot["fingerprint"] != self.plan["fingerprint"]:
             previous = json.loads((self.artifacts / f"{self.plan['id']}-environment.json").read_text(encoding="utf-8"))
@@ -156,7 +207,7 @@ class UpdateService:
             if actual != expected:
                 raise Uncheckable("Окружение изменилось вне выполненного плана; повторите проверку")
         plan = copy.deepcopy(self.plan)
-        completed = {item["module"] for item in execution["modules"]}
+        completed = {item["module"]: item["target"] for item in execution["modules"]}
 
         def rebase(report, roots):
             """Reuse checked wheels, excluding packages installed by the completed job."""
@@ -170,9 +221,18 @@ class UpdateService:
             return {**projected, "report": report}
 
         for item in plan["results"]:
-            if item["module"] in completed:
+            if snapshot["fingerprint"] != plan["fingerprint"]:
+                item.pop("compatible", None)
+                item.pop("conflict", None)
+            if item["module"] in completed and execution.get("compatible"):
+                item["before"] = completed[item["module"]]
+                item.pop("compatible", None)
+                item["diff"] = ""
+            elif item["module"] in completed:
                 item.update(status="up_to_date", before=item["target"], additions=[], reasons=[],
                             report={"version": "1", "install": []})
+            elif item["status"] in {"conditional", "reinstall"} and snapshot["fingerprint"] != self.plan["fingerprint"]:
+                item.update(status="unknown", reasons=["Окружение изменилось. Повторите проверку замен."])
             elif item["status"] == "safe":
                 roots = item.get("requirements", []) + item.get("constraints", []) if item.get("requirements_changed") else []
                 item.update(rebase(item["report"], roots))
@@ -183,7 +243,7 @@ class UpdateService:
             plan["batch"] = rebase(plan["batch"]["report"], roots)
         plan["batch_count"] = 0 if plan["batch_error"] else len(remaining)
         plan["counts"] = {status: sum(item["status"] == status for item in plan["results"])
-                          for status in ("safe", "risk", "unknown", "blocked", "up_to_date")}
+                          for status in ("safe", "conditional", "reinstall", "risk", "unknown", "blocked", "up_to_date")}
         plan.update(id=uuid.uuid4().hex, fingerprint=snapshot["fingerprint"])
         plan["environment"] = {key: snapshot[key] for key in ("python", "prefix", "fingerprint")}
         snapshot_path = self.artifacts / f"{plan['id']}-environment.json"
@@ -211,6 +271,11 @@ class UpdateService:
             raise Uncheckable("Укажите существующие имена custom modules")
         return {name: available[name] for name in dict.fromkeys(selection)}
 
+    def peer_dirs(self) -> list[str]:
+        """Include installed modules and each custom_nodes parent in compatibility checks."""
+        return sorted({str(path) for path in self.modules(None).values()} |
+                      {str(Path(root).resolve().parent) for root in self.roots()})
+
     def check(self, selection=None) -> dict:
         """Start an explicit background check, never executing install scripts."""
         if Path(sys.prefix).name != "p313-torch214-cu132":
@@ -220,15 +285,19 @@ class UpdateService:
         if execution and execution["phase"] not in {"done", "error", "cancelled"}:
             raise Uncheckable("Есть незавершённое обновление; проверьте status.json")
         with self.lock:
-            if self.state["phase"] == "checking" or self.queued:
+            if self.state["phase"] == "checking" or self.queued or self.maintaining:
                 raise Uncheckable("Уже выполняется проверка или поставлено обновление")
             self.plan = None
+            self.active_checks.clear()
             self.state = {"phase": "checking", "message": "Читается окружение", "plan": None}
 
         def worker():
             """Publish a complete immutable plan or an explicit failure."""
             try:
+                started = time.monotonic()
                 snapshot = environment_snapshot()
+                snapshot["peer_dirs"] = self.peer_dirs()
+                snapshot["module_dirs"] = [str(path) for path in self.modules(None).values()]
                 captured = {}
 
                 def capture(item):
@@ -239,16 +308,22 @@ class UpdateService:
                 def progress(name, current, total):
                     """Publish bounded background progress."""
                     with self.lock:
-                        self.state["message"] = f"Проверено {current}/{total}" + (f": {name}" if name else "")
+                        self.state["message"] = f"Проверено {current}/{total}"
 
-                plan = analyze_batch(modules, snapshot, progress=progress, module_callback=capture)
+                plan = analyze_batch(modules, snapshot, progress=progress, module_callback=capture,
+                                     resolution_cache=self.resolutions, activity=self.activity)
+                with self.lock:
+                    self.state["message"] = "Сверяется окружение после проверки"
                 if environment_snapshot()["fingerprint"] != snapshot["fingerprint"]:
                     raise Uncheckable("Окружение изменилось во время проверки")
                 plan.update(id=uuid.uuid4().hex, fingerprint=snapshot["fingerprint"], expires_at=time.time() + 3600)
-                logging.info("[ALEXZ update] Проверка завершена: готово к обновлению %s модулей", plan["batch_count"])
                 for item in plan["results"]:
-                    if item["status"] in {"risk", "unknown", "blocked"}:
+                    if item["status"] in {"conditional", "reinstall", "risk", "unknown", "blocked"}:
                         logging.warning("[ALEXZ update] %s: %s", item["module"], "; ".join(item["reasons"]))
+                    if item.get("compatible"):
+                        alternative = item["compatible"]
+                        logging.info("[ALEXZ update] %s: доступна совместимая версия %s (%s) без изменения пакетов",
+                                     item["module"], alternative["version"] or "без номера", alternative["target"][:12])
                 if plan["batch_error"]:
                     logging.warning("[ALEXZ update] Общий набор: %s", plan["batch_error"])
                 # Сохраняем исходный снимок для диагностики расхождений с отдельным worker.
@@ -266,6 +341,8 @@ class UpdateService:
                 with self.lock:
                     self.plan = plan
                     self.state = {"phase": "ready", "message": "Проверка завершена", "plan": self.public_plan(plan)}
+                logging.info("[ALEXZ update] Проверка завершена за %.1f с, готово к обновлению %s модулей",
+                             time.monotonic() - started, plan["batch_count"])
             except Exception as exc:  # Граница фонового job: не теряем результат проверки.
                 logging.exception("[ALEXZ update] Ошибка проверки модулей")
                 with self.lock:
@@ -278,8 +355,11 @@ class UpdateService:
     def public_plan(plan: dict) -> dict:
         """Exclude executable artifact URLs and internal filesystem paths from UI data."""
         result = copy.deepcopy(plan)
-        result["results"] = [{key: value for key, value in item.items() if key not in {"path", "report"}}
+        result["results"] = [{key: value for key, value in item.items() if key not in {"path", "report", "remote_id", "remote", "remote_ref", "branch"}}
                              for item in result["results"]]
+        for item in result["results"]:
+            if item.get("compatible"):
+                item["compatible"] = {key: item["compatible"][key] for key in ("target", "version")}
         result["batch"].pop("report", None)
         return result
 
@@ -289,7 +369,7 @@ class UpdateService:
             raise Uncheckable("Worker обновления в этой версии поддерживает POSIX; анализ доступен без worker")
         with self.lock:
             plan = self.plan
-            if not plan or payload.get("plan_id") != plan["id"] or self.queued or self.state["phase"] != "ready":
+            if self.maintaining or not plan or payload.get("plan_id") != plan["id"] or self.queued or self.state["phase"] != "ready":
                 raise Uncheckable("План отсутствует, устарел или уже поставлен в очередь")
             if payload.get("confirmed") is not True:
                 raise Uncheckable("Нужно подтверждение конкретного плана")
@@ -302,18 +382,53 @@ class UpdateService:
             module = payload.get("module")
             selected = [item for item in plan["results"] if item["module"] == module] if module else [
                 item for item in plan["results"] if item["status"] == "safe"]
-            if not selected or mode not in {"checked", "code_only"}:
+            if not selected or mode not in {"checked", "code_only", "upgrade", "reinstall", "compatible"}:
                 raise Uncheckable("Недопустимый режим или выбор модулей")
+            if mode == "compatible":
+                alternative = selected[0].get("compatible")
+                if (not module or len(selected) != 1 or selected[0]["status"] != "risk" or not alternative
+                        or selected[0].get("history_changed") or payload.get("confirm_target") != alternative["target"]):
+                    raise Uncheckable("Подтвердите проверенный совместимый commit одного модуля")
+                original = selected[0]
+                selected = [{**{key: original[key] for key in ("module", "path", "before")},
+                             **alternative, "latest": original["target"], "status": "compatible",
+                             "report": {"version": "1", "install": []}}]
+            reinstall = mode == "reinstall"
+            if reinstall:
+                if (not module or len(selected) != 1 or selected[0]["status"] != "reinstall"
+                        or not selected[0].get("history_changed") or payload.get("confirm_target") != selected[0]["target"]):
+                    raise Uncheckable("Подтвердите переустановку одного модуля и точный commit")
+                if Path(selected[0]["path"]).resolve() == self.project.resolve():
+                    raise Uncheckable("Переустановка самого виджета через его worker недоступна")
+            elif any(item.get("history_changed") for item in selected):
+                raise Uncheckable("История изменена. Нужна отдельная переустановка")
+            replacements = []
+            if mode == "upgrade":
+                if not module or len(selected) != 1 or selected[0]["status"] != "conditional":
+                    raise Uncheckable("Замена пакетов доступна только для одного проверенного модуля")
+            if mode == "upgrade" or (reinstall and selected[0].get("replacements")):
+                replacements = selected[0].get("replacements")
+                if not replacements or payload.get("confirm_replacements") != replacements:
+                    raise Uncheckable("Подтвердите точный список замен пакетов")
             if mode == "code_only" and (len(selected) != 1 or payload.get("acknowledge_risk") is not True):
                 raise Uncheckable("Обновление только кода требует отдельного подтверждения риска")
             if any(item["status"] in {"blocked", "up_to_date"} or not item.get("target") for item in selected):
                 raise Uncheckable("Git-состояние модуля не допускает обновление")
             if mode == "checked" and (any(item["status"] != "safe" for item in selected) or (not module and plan["batch_error"])):
                 raise Uncheckable("Выбранный набор не прошёл проверку")
-            report = selected[0]["report"] if module and mode == "checked" else plan["batch"].get("report")
+            report = selected[0]["report"] if module and mode != "code_only" else plan["batch"].get("report")
             execution = {"id": plan["id"], "fingerprint": plan["fingerprint"], "expires_at": plan["expires_at"], "port": self.port(),
-                         "modules": selected, "report": report if mode == "checked" else {"version": "1", "install": []},
+                         "modules": selected, "report": report if mode != "code_only" else {"version": "1", "install": []},
                          "execution_mode": "online", "session_path": str(self.session_path), "server_session": self.server_session}
+            if mode == "compatible":
+                execution.update(compatible=True, confirm_target=selected[0]["target"])
+            offline = bool(replacements)
+            if reinstall or offline:
+                execution["module_roots"] = [str(Path(root).resolve()) for root in self.roots()]
+            if reinstall:
+                execution.update(reinstall=True, confirm_target=selected[0]["target"])
+            if offline:
+                execution.update(execution_mode="offline", replacements=replacements, peer_dirs=self.peer_dirs())
             validate_plan(execution)
             directory = self.artifacts / plan["id"]
             directory.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -322,19 +437,31 @@ class UpdateService:
             path.chmod(0o600)
             write_status(directory / "status.json", "queued", "Обновление запускается. Не запускайте генерацию и не перезапускайте ComfyUI")
             try:
-                worker_process = Popen([sys.executable, "-u", str(self.project / "scripts/module_update_worker.py"),
-                                  str(path), str(os.getpid()), "--immediate"], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
+                command = [sys.executable, "-u", str(self.project / "scripts/module_update_worker.py"),
+                           str(path), str(os.getpid())]
+                if offline:
+                    logging.warning("[ALEXZ update] После появления инструкции в виджете сохраните workflow "
+                                    "и остановите ComfyUI через Ctrl+C в этом терминале. "
+                                    "В отдельном терминале следите за журналом: %s", directory / "worker.log")
+                    # После остановки сервера stdout не должен остаться в закрытом pipe.
+                    with (directory / "worker.log").open("w", encoding="utf-8") as log:
+                        worker_process = Popen(command, stdin=subprocess.DEVNULL, stdout=log,
+                                               stderr=subprocess.STDOUT, start_new_session=True)
+                else:
+                    worker_process = Popen([*command, "--immediate"], stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                           text=True, bufsize=1, start_new_session=True)
                 if isinstance(worker_process.pid, int):
                     (directory / "worker.json").write_text(json.dumps({"pid": worker_process.pid}), encoding="utf-8")
-                    threading.Thread(target=forward_worker_output, args=(worker_process, directory / "worker.log"),
-                                     name="alexz-update-output", daemon=True).start()
+                    if not offline:
+                        threading.Thread(target=forward_worker_output, args=(worker_process, directory / "worker.log"),
+                                         name="alexz-update-output", daemon=True).start()
             except OSError as exc:
                 write_status(directory / "status.json", "error", str(exc))
                 raise
             self.queued = True
         return {"status": "queued", "directory": str(directory),
-                "message": "Выполняется обновление. Дождитесь завершения, затем перезапустите ComfyUI"}
+                "message": "Дождитесь приглашения закрыть ComfyUI" if offline else "Выполняется обновление. Дождитесь завершения, затем перезапустите ComfyUI"}
 
     def status_without_lock(self) -> dict | None:
         """Read the latest execution without recursively acquiring the state lock."""
@@ -360,7 +487,7 @@ class UpdateService:
         return {**status, "directory": str(path.parent)}
 
     def cancel(self, payload: dict) -> dict:
-        """Cancel a legacy waiting job even when its in-memory plan was lost."""
+        """Cancel a waiting job even when its in-memory plan was lost."""
         with self.lock:
             status = self.status_without_lock()
             if not status or payload.get("plan_id") != Path(status["directory"]).name:
@@ -378,6 +505,16 @@ def register_routes(PromptServer, web, roots, project: Path, *, capture_module=N
                             busy=lambda: PromptServer.instance.prompt_queue.get_tasks_remaining() > 0)
     routes = PromptServer.instance.routes
 
+    def expire_backups():
+        """Expire old successful clones without delaying server startup."""
+        try:
+            service.manage_backups()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            logging.warning("[ALEXZ update] Очистка копий при запуске пропущена — %s", exc)
+
+    if backups.policy(service.artifacts) in backups.DAYS:
+        threading.Thread(target=expire_backups, daemon=True).start()
+
     async def handle(request, action):
         """Reject unauthorized calls and return structured errors."""
         if not local_request(request):
@@ -390,6 +527,17 @@ def register_routes(PromptServer, web, roots, project: Path, *, capture_module=N
         except (Uncheckable, ValueError, OSError, subprocess.SubprocessError) as exc:
             logging.error("[ALEXZ update] %s", exc)
             return web.json_response({"error": str(exc)}, status=409)
+
+    @routes.get(ROUTE_BACKUPS)
+    async def update_plan_backups(request):
+        """Scan Conda clone sizes only when the user opens the backup panel."""
+        return await handle(request, lambda _: {"policy": backups.policy(service.artifacts),
+                                                "items": backups.entries(service.artifacts, sizes=True)})
+
+    @routes.post(ROUTE_BACKUPS)
+    async def change_update_backups(request):
+        """Apply a confirmed retention preference or remove one selected clone."""
+        return await handle(request, service.manage_backups)
 
     @routes.get(ROUTE_STATUS)
     async def update_plan_status(request):

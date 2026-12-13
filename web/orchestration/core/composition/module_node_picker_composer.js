@@ -212,10 +212,17 @@ export function renderModuleNodePicker(container, options = {}) {
     const moduleNodeDiffs = runtimeProjection.moduleNodeDiffs;
     const moduleInlineStatus = runtimeProjection.moduleInlineStatus;
     const updatedModulesSession = runtimeProjection.updatedModulesSession;
-    const formatTrackedModuleOption = (name, count, badges, marks) => formatModuleOption(name, count, {
-        ...badges,
-        updatedBetweenRuns: Boolean(badges?.updatedBetweenRuns) || updatedModulesSession.has(name),
-    }, marks);
+    const checkedModules = new Map();
+    const formatTrackedModuleOption = (name, count, badges, marks) => {
+        const item = checkedModules.get(name);
+        const remote = item ? Boolean(item.before && item.target && item.before !== item.target)
+            : Boolean(badges?.hasRemoteUpdate);
+        return formatModuleOption(name, count, {
+            hasRemoteUpdate: remote,
+            hasUnknownUpdate: item ? item.status === "unknown" : Boolean(badges?.hasUnknownUpdate),
+            updatedBetweenRuns: updatedModulesSession.has(name) && (!item || item.status === "up_to_date"),
+        }, marks);
+    };
     const isPickerAlive = runtimeProjection.isPickerAlive;
     const fetchNodeCatalogApi = runtimeProjection.fetchNodeCatalogApi;
     const fetchModuleInfoApi = runtimeProjection.fetchModuleInfoApi;
@@ -455,11 +462,19 @@ export function renderModuleNodePicker(container, options = {}) {
         alert: customAlert,
         alertText: customAlertText,
         onPlanReady: () => flowStage.refreshCustomNodesInfoFlow({ skipRuntimeRefresh: true }),
-        onModulesUpdated: (modules) => {
+        onModulesUpdated: (modules, results = []) => {
+            const changed = new Set([...checkedModules.keys(), ...updatedModulesSession]);
+            checkedModules.clear();
+            updatedModulesSession.clear();
+            for (const item of results) {
+                checkedModules.set(item.module, item);
+                changed.add(item.module);
+            }
             for (const name of modules) {
                 updatedModulesSession.add(name);
-                catalogController.setModuleOptionText(name);
+                changed.add(name);
             }
+            for (const name of changed) catalogController.setModuleOptionText(name);
         },
     });
     modulePanelController.setUpdateRenderer(updateControls.renderModuleCard);

@@ -8,12 +8,13 @@ import json
 import posixpath
 import sys
 import sysconfig
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Callable
 
 from packaging.markers import default_environment
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 
 class Uncheckable(ValueError):
@@ -22,6 +23,20 @@ class Uncheckable(ValueError):
 
 class DependencyRisk(Uncheckable):
     """Indicate a known conflict with the protected environment."""
+
+
+class VersionConflict(DependencyRisk):
+    """Carry both sides of a proven conflict through the resolver cache."""
+
+    def __init__(self, detail):
+        """Keep a serializable explanation alongside the human-readable reason."""
+        self.detail = detail
+        super().__init__(f"Нужен {detail['name']}{detail['required']}, но {detail['owner']} "
+                         f"требует {detail['name']}{detail['constraint']}")
+
+
+class MissingWheel(Uncheckable):
+    """Indicate that pip could not find a compatible binary distribution on PyPI."""
 
 
 def environment_snapshot() -> dict:
@@ -36,6 +51,8 @@ def environment_snapshot() -> dict:
         if name:
             packages[canonicalize_name(name)] = {
                 "version": dist.version,
+                "upgradeable": (dist.read_text("INSTALLER") or "").strip() == "pip"
+                               and dist.read_text("direct_url.json") is None,
                 "requires_dist": sorted(dist.requires or []),
             }
     data = {"python": sys.executable, "prefix": sys.prefix, "packages": packages,
@@ -150,23 +167,78 @@ def dependency_conflicts(packages: dict, markers: dict, roots: list[str] = ()) -
     return sorted(problems)
 
 
-def project_report(snapshot: dict, report: dict, roots: list[str]) -> dict:
-    """Reject replacements and new conflicts introduced by a pip installation plan."""
+def can_upgrade(name: str, package: dict) -> bool:
+    """Allow only ordinary pip distributions outside the protected runtime."""
+    return (package.get("upgradeable") is True
+            and (not name.startswith("nvidia-") or name == "nvidia-vfx")
+            and name not in {"pip", "setuptools", "wheel", "packaging", "conda", "python",
+                             "numpy", "scipy", "triton", "xformers", "accelerate", "bitsandbytes",
+                             "flash-attn", "sageattention", "tensorrt", "onnxruntime", "onnxruntime-gpu"}
+            and not name.startswith(("torch", "pytorch", "cuda", "cupy", "triton-", "tensorrt-",
+                                     "comfyui-", "comfy-")))
+
+
+def peer_requirements(directories: list[str], selected: str) -> list[str]:
+    """Read declarative constraints from other local modules and ComfyUI."""
+    roots = set()
+    for directory in directories:
+        if directory == selected:
+            continue
+        base = Path(directory)
+
+        def read(path):
+            """Keep local includes inside their owner directory."""
+            file = base / path
+            if not file.resolve().is_relative_to(base.resolve()):
+                raise Uncheckable(f"{base.name}: include вне каталога")
+            return file.read_text(encoding="utf-8-sig") if file.is_file() else None
+
+        try:
+            data = read_requirements(read)
+        except (ValueError, OSError) as exc:
+            raise Uncheckable(f"{base.name}: не удалось проверить зависимости: {exc}") from exc
+        roots.update(data["requirements"] + data["constraints"])
+    return sorted(roots)
+
+
+def plan_requirements(snapshot: dict, report: dict, requirements: list[str], constraints: list[str]) -> list[str]:
+    """Apply constraints only to packages present in the projected environment."""
+    names = set(snapshot["packages"]) | {canonicalize_name(item["metadata"]["name"]) for item in report["install"]}
+    return requirements + [raw for raw in constraints if canonicalize_name(Requirement(raw).name) in names]
+
+
+def project_report(snapshot: dict, report: dict, roots: list[str], *, upgrades=(), peers=()) -> dict:
+    """Validate explicitly allowed upgrades and reject new dependency conflicts."""
     if report.get("version") != "1" or not isinstance(report.get("install"), list):
         raise Uncheckable("Неподдерживаемый формат pip report")
     packages = dict(snapshot["packages"])
     additions = []
+    replacements = []
+    seen = set()
     for item in report["install"]:
         metadata = item["metadata"]
         name = canonicalize_name(metadata["name"])
         version = metadata["version"]
-        if name in packages and packages[name]["version"] != version:
-            raise Uncheckable(f"План заменяет защищённый пакет {name}")
+        if name in seen:
+            raise Uncheckable(f"Повтор пакета в плане: {name}")
+        seen.add(name)
+        if name in packages:
+            old = packages[name]["version"]
+            if name not in upgrades or not can_upgrade(name, packages[name]):
+                raise DependencyRisk(f"План заменяет защищённый пакет {name}")
+            if Version(version) <= Version(old) or Version(version).is_prerelease:
+                raise DependencyRisk(f"Недопустимая замена {name}: {old} → {version}")
+            replacements.append({"name": name, "before": old, "version": version})
+        else:
+            additions.append({"name": name, "version": version})
         if item.get("is_yanked") or item.get("is_direct"):
             raise Uncheckable(f"Непроверенный источник пакета {name}")
         packages[name] = {"version": version, "requires_dist": metadata.get("requires_dist", [])}
-        additions.append({"name": name, "version": version})
     baseline = snapshot["baseline"] if "baseline" in snapshot else dependency_conflicts(snapshot["packages"], snapshot["markers"])
     projected = dependency_conflicts(packages, snapshot["markers"], roots)
-    return {"additions": additions, "baseline": baseline,
-            "conflicts": sorted(set(projected) - set(baseline))}
+    conflicts = set(projected) - set(baseline)
+    if replacements and peers:
+        previous = dependency_conflicts(snapshot["packages"], snapshot["markers"], list(peers))
+        conflicts.update(set(dependency_conflicts(packages, snapshot["markers"], list(peers))) - set(previous))
+    return {"additions": additions, "replacements": sorted(replacements, key=lambda item: item["name"]),
+            "baseline": baseline, "conflicts": sorted(conflicts)}

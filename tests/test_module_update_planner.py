@@ -17,6 +17,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utils"))
 from module_updates import dependencies, executor, planner, service
+from module_updates.resolution_cache import ResolutionCache
 
 
 def snapshot(packages=None):
@@ -129,8 +130,46 @@ def test_existing_package_replacement_is_risk(repository, pip_dry_run):
     pip_dry_run.error = "ResolutionImpossible: demo>=2 conflicts with protected demo==1"
     result = planner.analyze_module("demo", installed, snapshot({"demo": package("1")}))
     assert result["status"] == "risk"
-    assert "ResolutionImpossible" in result["reasons"][0]
-    assert len(pip_dry_run.calls) == 1
+    assert "защищена установленная версия 1" in result["reasons"][0]
+    assert not pip_dry_run.calls
+
+
+def test_transitive_protected_conflict(monkeypatch):
+    """Report the protected package discovered in a second resolution round."""
+    def resolve(command, **kwargs):
+        """Simulate a wheel requiring a newer PyJWT."""
+        if "pyjwt" in Path(command[command.index("-r") + 1]).read_text():
+            raise dependencies.Uncheckable("Requirement already satisfied: Pillow\nResolutionImpossible")
+        report = {"install": [{"metadata": {"name": "demo", "requires_dist": ["pyjwt[crypto]>=2.10.1"]}}]}
+        Path(command[command.index("--report") + 1]).write_text(json.dumps(report))
+
+    monkeypatch.setattr(planner, "run", resolve)
+    with pytest.raises(dependencies.DependencyRisk) as error:
+        planner.resolve_dependencies(snapshot({"pyjwt": package("2.8.0")}), ["demo"], [])
+    assert "pyjwt>=2.10.1" in str(error.value)
+    assert "2.8.0" in str(error.value)
+    assert "Pillow" not in str(error.value)
+
+
+def test_missing_upstream_reason(repository):
+    """Explain silent git config failures for a branch without a remote."""
+    _, installed, _ = repository
+    planner.git(installed, "remote", "remove", "origin")
+    result = planner.analyze_module("demo", installed, snapshot())
+    assert result["status"] == "unknown"
+    assert "branch.main.remote" in result["reasons"][0]
+
+
+@pytest.mark.parametrize("message, expected", [
+    ("fatal: could not read Username: terminal prompts disabled", "авторизацию"),
+    ("[rejected] master -> origin/master (non-fast-forward)", "историю upstream"),
+])
+def test_fetch_failure_reason(message, expected, tmp_path):
+    """Explain fetch failures without retrying or forcing updates."""
+    with patch.object(planner, "run", side_effect=dependencies.Uncheckable(message)) as run:
+        with pytest.raises(dependencies.Uncheckable, match=expected):
+            planner.git(tmp_path, "fetch", "origin")
+    run.assert_called_once()
 
 
 def test_command_failure_retains_stdout_conflict_explanation():
@@ -939,3 +978,489 @@ def test_individual_update_does_not_accept_unrelated_environment_changes(tmp_pat
     with patch.object(service, "environment_snapshot", return_value=snapshot({"demo": package("2")})):
         with pytest.raises(dependencies.Uncheckable, match="вне выполненного плана"):
             updater.advance_plan(directory)
+
+
+@pytest.mark.parametrize("peer_pin, status", [("demo<3", "conditional"), ("demo<2", "risk")])
+def test_conditional_upgrade_excluded_from_batch(repository, tmp_path, monkeypatch, peer_pin, status):
+    """Unlock only eligible versions, keeping unrelated pins and peer restrictions."""
+    _, installed, commit = repository
+    commit({"requirements.txt": "demo>=2\n"})
+    peer = tmp_path / "peer"
+    peer.mkdir()
+    (peer / "requirements.txt").write_text(peer_pin)
+    environment = snapshot({"demo": {**package("1"), "upgradeable": True}, "torch": package("2")})
+    environment["peer_dirs"] = [str(installed), str(peer)]
+    original = planner.run
+    pins = []
+
+    def resolve(command, **kwargs):
+        """Emulate pip reporting an install only after the first pin is removed."""
+        if "pip" not in command:
+            return original(command, **kwargs)
+        pins.append(Path(command[command.index("-c") + 1]).read_text())
+        if "demo==1" in pins[-1]:
+            raise dependencies.Uncheckable("ResolutionImpossible")
+        report = {"version": "1", "install": [{"metadata": {"name": "Demo", "version": "2"}}]}
+        Path(command[command.index("--report") + 1]).write_text(json.dumps(report))
+        return ""
+
+    monkeypatch.setattr(planner, "run", resolve)
+    cache = ResolutionCache()
+    plan = planner.analyze_batch({"demo": installed}, environment, resolution_cache=cache)
+    item = plan["results"][0]
+    assert item["status"] == status
+    assert item["replacements"] == [{"name": "demo", "before": "1", "version": "2"}]
+    assert not item["additions"] and plan["batch_count"] == 0
+    (peer / "requirements.txt").write_text("demo<2" if status == "conditional" else "demo<3")
+    refreshed = planner.analyze_batch({"demo": installed}, environment, resolution_cache=cache)
+    assert refreshed["results"][0]["status"] == ("risk" if status == "conditional" else "conditional")
+    assert len(pins) == 1 and "torch==2" in pins[0] and "demo==" not in pins[0]
+
+
+@pytest.mark.parametrize("name", ["torch", "torchvision", "nvidia-cuda-runtime-cu13", "nvidia-cudnn-cu13",
+                                  "triton", "pip", "numpy", "comfyui-frontend-package"])
+def test_protected_runtime_cannot_be_unlocked(name):
+    """Keep critical packages pinned even with a forged upgrade list."""
+    report = {"version": "1", "install": [{"metadata": {"name": name, "version": "2"}}]}
+    with pytest.raises(dependencies.DependencyRisk):
+        dependencies.project_report(snapshot({name: {**package("1"), "upgradeable": True}}),
+                                    report, [], upgrades={name})
+
+
+def test_upgrade_metadata_conflicts_and_downgrade():
+    """Reject downgrades and detect reverse dependencies on the original version."""
+    env = snapshot({"demo": {**package("1"), "upgradeable": True}, "consumer": package("1", ["demo<2"])})
+    report = {"version": "1", "install": [{"metadata": {"name": "demo", "version": "2"}}]}
+    result = dependencies.project_report(env, report, [], upgrades={"demo"})
+    assert any("consumer" in reason for reason in result["conflicts"])
+    report["install"][0]["metadata"]["version"] = "0.9"
+    with pytest.raises(dependencies.DependencyRisk):
+        dependencies.project_report(env, report, [], upgrades={"demo"})
+
+
+def test_confirm_exact_upgrade_and_wait_for_shutdown(repository, tmp_path):
+    """Require explicit per-module consent and detach worker output from the server."""
+    _, installed, commit = repository
+    target = commit({"requirements.txt": "demo>=2"})
+    planner.git(installed, "fetch", "origin")
+    updater = service.UpdateService(lambda: [installed.parent], tmp_path / "project")
+    plan = execution_plan(installed, target)
+    env = snapshot({"demo": {**package("1"), "upgradeable": True}})
+    changes = [{"name": "demo", "before": "1", "version": "2"}]
+    report = {"version": "1", "install": [{"metadata": {"name": "demo", "version": "2"}}]}
+    item = {**plan["modules"][0], "status": "conditional", "report": report, "requirements": ["demo>=2"],
+            "replacements": changes}
+    updater.plan = {**plan, "results": [item], "batch": {}, "batch_error": ""}
+    updater.state["phase"] = "ready"
+    payload = {"plan_id": plan["id"], "confirmed": True, "module": "demo", "mode": "upgrade"}
+    with patch.object(executor, "environment_snapshot", return_value=env), patch.object(service, "Popen") as spawn:
+        for invalid in ({"mode": "checked"}, {"module": None}, {}, {"confirm_replacements": []}):
+            with pytest.raises(dependencies.Uncheckable):
+                updater.apply({**payload, **invalid})
+        spawn.assert_not_called()
+        result = updater.apply({**payload, "confirm_replacements": changes})
+        assert "--immediate" not in spawn.call_args.args[0]
+        assert spawn.call_args.kwargs["stdout"] != subprocess.PIPE
+        job = json.loads((Path(result["directory"]) / "plan.json").read_text())
+        assert job["execution_mode"] == "offline"
+        assert job["replacements"] == changes
+        with pytest.raises(dependencies.Uncheckable):
+            executor.validate_plan({**job, "execution_mode": "online"})
+        with pytest.raises(dependencies.Uncheckable):
+            executor.validate_plan({**job, "replacements": [{**changes[0], "version": "3"}]})
+        peer = installed.parent / "peer"
+        peer.mkdir()
+        (peer / "requirements.txt").write_text("demo<2")
+        with pytest.raises(dependencies.Uncheckable, match="конфликты"):
+            executor.validate_plan(job)
+
+
+def test_history_marker_requires_matching_commit_and_no_new_update(repository, tmp_path):
+    """Clear a stale check mark on a new upstream commit or a changed local HEAD."""
+    _, installed, commit = repository
+    updater = service.UpdateService(lambda: [installed.parent], tmp_path / "project")
+    directory = updater.artifacts / "job"
+    directory.mkdir()
+    target = planner.git(installed, "rev-parse", "HEAD")
+    (directory / "plan.json").write_text(json.dumps({"modules": [
+        {"module": "demo", "path": str(installed), "before": "old", "target": target}]}))
+    executor.write_status(directory / "status.json", "done", "done")
+    assert updater.status()["updated_modules"] == ["demo"]
+    updater.state["plan"] = {"results": [{"module": "demo", "status": "safe"}]}
+    assert updater.status()["updated_modules"] == []
+    updater.state["plan"] = None
+    commit({"node.py": "new"})
+    planner.git(installed, "pull", "--ff-only")
+    assert updater.status()["updated_modules"] == []
+
+
+def test_local_conflict_stops_before_transitive_network_round(monkeypatch):
+    """Stop when MCP metadata proves the installed consumer cannot accept PyJWT."""
+    env = snapshot({"pyjwt": {**package("2.8.0"), "upgradeable": True},
+                    "zhipuai": package("1", ["PyJWT>=2.8.0,<2.9.0"])})
+    env["force_dry_run"] = True
+    calls = []
+
+    def resolve(command, timeout):
+        """Return transitive metadata without network access."""
+        calls.append(command)
+        assert command[command.index("--timeout") + 1] == "6"
+        assert 0 < timeout <= 75
+        report = {"version": "1", "install": [{"metadata": {
+            "name": "mcp", "version": "1", "requires_dist": ["pyjwt[crypto]>=2.10.1"]}}]}
+        Path(command[command.index("--report") + 1]).write_text(json.dumps(report))
+
+    monkeypatch.setattr(planner, "run", resolve)
+    with pytest.raises(dependencies.DependencyRisk, match="zhipuai"):
+        planner.resolve_dependencies(env, ["mcp"], [])
+    assert len(calls) == 1
+
+
+def test_local_bounds_ignore_inactive_and_overlapping_requirements():
+    """Avoid blocking compatible ranges and inactive platform requirements."""
+    env = snapshot({"demo": {**package("1"), "upgradeable": True},
+                    "consumer": package("1", ["demo<2; python_version < '2'", "demo<=2"])})
+    assert planner.local_upgrades(env, {"demo>=2"}, []) == {"demo"}
+    assert planner.local_upgrades(env, {"demo>=2; python_version < '2'"}, []) == set()
+
+
+def test_resolution_cache_scope_expiry_and_worktree(repository, pip_dry_run, monkeypatch):
+    """Reuse only pip results and invalidate for commits, environment and elapsed time."""
+    _, installed, commit = repository
+    commit({"requirements.txt": "demo>=1.0\n"})
+    env = snapshot({"demo": package("1")})
+    cache = ResolutionCache()
+    now = [1000]
+    monkeypatch.setattr("module_updates.resolution_cache.time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def check():
+        """Repeat an explicit refresh against a disposable repository."""
+        return planner.analyze_batch({"demo": installed}, env, resolution_cache=cache)["results"][0]
+
+    assert check()["status"] == "safe"
+    assert check()["status"] == "safe"
+    assert len(pip_dry_run.calls) == 1
+    (installed / "requirements.txt").write_text("local>=2\n")
+    assert check()["status"] == "blocked"
+    (installed / "requirements.txt").write_text("demo>=1\n")
+    commit({"node.py": "new"})
+    assert check()["status"] == "safe"
+    assert len(pip_dry_run.calls) == 2
+    env["fingerprint"] = "changed"
+    assert check()["status"] == "safe"
+    assert len(pip_dry_run.calls) == 3
+    now[0] += 1801
+    assert check()["status"] == "safe"
+    assert len(pip_dry_run.calls) == 4
+
+
+@pytest.mark.parametrize("error,ttl", [(dependencies.DependencyRisk("conflict"), 300),
+                                      (dependencies.MissingWheel("Нет совместимого wheel для demo"), 120),
+                                      (dependencies.Uncheckable("Connection timeout: No matching distribution found"), 0)])
+def test_negative_resolution_cache(monkeypatch, error, ttl):
+    """Expire negative answers quickly and never retain transport failures."""
+    cache = ResolutionCache()
+    now = [100]
+    monkeypatch.setattr("module_updates.resolution_cache.time", SimpleNamespace(monotonic=lambda: now[0]))
+    with patch.object(planner, "resolve_dependencies", side_effect=error) as resolve:
+        for index in range(3):
+            if index == 2:
+                now[0] += ttl
+            with pytest.raises(type(error)):
+                cache.resolve("fixture", resolve)
+        assert resolve.call_count == (2 if ttl else 3)
+
+
+@pytest.mark.parametrize("message", [
+    "ERROR: Could not find a version that satisfies the requirement nvidia-vfx>=0.2 (from versions: none)",
+    "ERROR: No matching distribution found for nvidia-vfx>=0.2",
+])
+def test_missing_wheel_guidance(repository, pip_dry_run, message):
+    """Keep actionable guidance visible in the module reason across refreshes."""
+    _, installed, commit = repository
+    commit({"requirements.txt": "nvidia-vfx>=0.2\n"})
+    pip_dry_run.error = message
+    cache = ResolutionCache()
+    for _ in range(2):
+        plan = planner.analyze_batch({"demo": installed}, snapshot(), resolution_cache=cache)
+        item = plan["results"][0]
+        assert item["status"] == "unknown" and plan["batch_count"] == 0
+        reason = item["reasons"][0]
+        assert "nvidia-vfx>=0.2" in reason and "from versions" not in reason
+        assert ".whl" in reason and "из исходников" in reason and "Refresh Custom Nodes Info" in reason
+    assert len(pip_dry_run.calls) == 1
+
+
+def test_pip_network_error_does_not_suggest_building_wheels():
+    """Avoid suggesting a source build if the package index was unreachable."""
+    output = "Could not fetch URL https://pypi.org/simple/demo/\nERROR: No matching distribution found for demo"
+    assert planner.missing_wheel_requirement(output) is None
+
+
+def test_progress_lists_only_active_modules(tmp_path, monkeypatch):
+    """Show elapsed time across stage changes and remove completed tasks."""
+    updater = service.UpdateService(lambda: [], tmp_path)
+    updater.state.update(phase="checking", message="Проверено 99/101")
+    now = [10]
+    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    updater.activity("first", "Проверка Git")
+    updater.activity("second", "Проверка Git")
+    now[0] += 7
+    updater.activity("first", "Поиск wheel на PyPI")
+    updater.activity("second", "")
+    now[0] += 2
+    assert updater.status()["message"] == "Проверено 99/101\n⏳ first — Поиск wheel на PyPI (9 с)"
+    updater.activity("first", "")
+    assert updater.status()["message"] == "Проверено 99/101"
+
+
+def test_pip_timeout_remains_unknown_and_retryable(repository, monkeypatch):
+    """Retry a timed-out resolver on the next refresh without approving the module."""
+    _, installed, commit = repository
+    commit({"requirements.txt": "new>=1\n"})
+    original = planner.run
+    attempts = []
+
+    def timeout_run(command, **kwargs):
+        """Simulate a deadline without contacting the package index."""
+        if "pip" not in command:
+            return original(command, **kwargs)
+        attempts.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(planner, "run", timeout_run)
+    cache = ResolutionCache()
+    for _ in range(2):
+        result = planner.analyze_batch({"demo": installed}, snapshot(), resolution_cache=cache)
+        assert result["results"][0]["status"] == "unknown"
+        assert result["batch_count"] == 0
+    assert len(attempts) == 2 and all(0 < seconds <= 75 for seconds in attempts)
+
+
+def rewrite_upstream(repository):
+    """Replace the fixture branch with a deliberately unrelated root commit."""
+    upstream, installed, commit = repository
+    planner.git(upstream, "checkout", "--orphan", "new-root")
+    target = commit({"new.py": "new module\n", "pyproject.toml": '[project]\ndependencies = ["demo>=1"]\n'})
+    planner.git(upstream, "branch", "-M", "main")
+    return installed, target
+
+
+def test_disconnected_reinstall_and_restore(repository, tmp_path, pip_dry_run):
+    """Exercise immediate replacement, restart notice and recovery with disposable clones."""
+    from io import BytesIO
+    from module_updates.reinstall import restore
+
+    installed, target = rewrite_upstream(repository)
+    old = planner.git(installed, "rev-parse", "HEAD")
+    (installed / "settings.json").write_text("keep")
+    env = snapshot({"demo": package("1")})
+    report = planner.analyze_batch({"demo": installed}, env)
+    item = report["results"][0]
+    assert item["status"] == "reinstall", item["reasons"]
+    assert item["history_changed"] and item["target"] == target
+    assert report["batch_count"] == 0 and len(pip_dry_run.calls) == 1
+    assert planner.git(installed, "rev-parse", "HEAD") == old
+    updater = service.UpdateService(lambda: [installed.parent], tmp_path / "project")
+    updater.plan = {**report, "id": "job", "expires_at": time.time() + 60, "fingerprint": env["fingerprint"]}
+    updater.state["phase"] = "ready"
+    payload = {"plan_id": "job", "module": "demo", "confirmed": True, "mode": "reinstall"}
+    with patch.object(executor, "environment_snapshot", return_value=env), patch.object(service, "Popen") as spawn:
+        for invalid in ({}, {"confirm_target": old}, {"mode": "checked"}, {"module": None},
+                        {"mode": "code_only", "acknowledge_risk": True}):
+            with pytest.raises(dependencies.Uncheckable):
+                updater.apply({**payload, **invalid})
+        spawn.assert_not_called()
+        queued = updater.apply({**payload, "confirm_target": target})
+        assert "--immediate" in spawn.call_args.args[0]
+    directory = Path(queued["directory"])
+    plan = json.loads((directory / "plan.json").read_text())
+    assert plan["execution_mode"] == "online"
+    def idle(*args, **kwargs):
+        """Return a fresh response for every queue check."""
+        return BytesIO(b'{"queue_running": [], "queue_pending": []}')
+
+    with patch.object(executor, "environment_snapshot", return_value=env), patch.object(
+            executor.urllib.request, "urlopen", side_effect=idle), patch.object(executor, "ensure_server_stopped") as stopped:
+        with pytest.raises(dependencies.Uncheckable):
+            executor.validate_plan({**plan, "confirm_target": old})
+        executor.wait_and_execute(directory / "plan.json", os.getpid(), immediate=True)
+        stopped.assert_not_called()
+    status = updater.status()
+    assert status["execution"]["phase"] == "done", status["execution"]["message"]
+    assert status["execution"]["reinstalled_module"] == "demo"
+    assert status["restart_required_modules"] == ["demo"]
+    assert "execution" not in service.UpdateService(lambda: [installed.parent], tmp_path / "project").status()
+    assert planner.git(installed, "rev-parse", "HEAD") == target
+    assert planner.git(installed, "rev-parse", "@{u}") == target
+    assert (directory / "module-backup" / "settings.json").read_text() == "keep"
+    assert not (installed / "settings.json").exists()
+    (installed / "new-settings.json").write_text("keep too")
+    with pytest.raises(dependencies.Uncheckable):
+        restore(directory, "wrong")
+    restore(directory, "demo")
+    assert planner.git(installed, "rev-parse", "HEAD") == old
+    assert (installed / "settings.json").read_text() == "keep"
+    assert (directory / "replaced-module" / "new-settings.json").read_text() == "keep too"
+
+
+def test_reinstall_rejects_moved_upstream(repository, tmp_path, pip_dry_run):
+    """Keep the original folder when upstream moves after the user checks it."""
+    from module_updates.reinstall import stage_checkout
+
+    installed, _ = rewrite_upstream(repository)
+    item = planner.analyze_module("demo", installed, snapshot({"demo": package("1")}))
+    assert item["status"] == "reinstall", item["reasons"]
+    repository[2]({"later.py": "changed"})
+    directory = tmp_path / "job"
+    directory.mkdir()
+    with pytest.raises(dependencies.Uncheckable, match="Upstream"):
+        stage_checkout(item, directory)
+    assert planner.git(installed, "rev-parse", "HEAD") == item["before"]
+    assert not (directory / "module-backup").exists()
+
+
+def test_reinstall_rejects_local_changes_and_conflicts(repository, pip_dry_run):
+    """Keep both dirty worktrees and dependency conflicts out of reinstall actions."""
+    installed, _ = rewrite_upstream(repository)
+    item = planner.analyze_module("demo", installed, snapshot({"demo": package("0.1")}))
+    assert item["history_changed"] and item["status"] == "risk"
+    (installed / "requirements.txt").write_text("local>=2")
+    item = planner.analyze_module("demo", installed, snapshot())
+    assert item["history_changed"] and item["status"] == "blocked"
+    assert not pip_dry_run.calls
+
+
+def test_divergence_with_common_base_is_not_a_reinstall(repository):
+    """Never suggest replacing a repository for ordinary local commits."""
+    _, installed, commit = repository
+    planner.git(installed, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                "commit", "--allow-empty", "-m", "local")
+    commit({"new.py": "new"})
+    item = planner.analyze_module("demo", installed, snapshot())
+    assert item["status"] == "unknown" and not item.get("history_changed")
+
+
+def test_failed_directory_exchange_restores_original(tmp_path, monkeypatch):
+    """Recover the initial tree when the second directory rename fails."""
+    from module_updates.reinstall import exchange
+
+    old, new, backup = (tmp_path / name for name in ("installed", "incoming", "backup"))
+    old.mkdir()
+    new.mkdir()
+    (old / "data").write_text("keep")
+    rename = Path.rename
+
+    def fail_second(path, target):
+        """Inject a rename failure after saving the original tree."""
+        if path == new:
+            raise OSError("fixture failure")
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", fail_second)
+    with pytest.raises(OSError, match="fixture failure"):
+        exchange(old, new, backup)
+    assert (old / "data").read_text() == "keep"
+    assert new.is_dir() and not backup.exists()
+
+def test_reinstall_with_package_replacement_waits_for_shutdown(repository, tmp_path, pip_dry_run):
+    """Continue enforcing shutdown for an acknowledged pip replacement."""
+    installed, target = rewrite_upstream(repository)
+    env = snapshot({"demo": {**package("1"), "upgradeable": True}})
+    item = planner.analyze_module("demo", installed, env)
+    changes = [{"name": "demo", "before": "1", "version": "2"}]
+    item.update(replacements=changes, report={"version": "1", "install": [
+        {"metadata": {"name": "demo", "version": "2"}}]})
+    updater = service.UpdateService(lambda: [installed.parent], tmp_path / "project")
+    updater.plan = {"id": "job", "expires_at": time.time() + 60, "fingerprint": env["fingerprint"],
+                    "results": [item], "batch": {}}
+    updater.state["phase"] = "ready"
+    payload = {"plan_id": "job", "module": "demo", "confirmed": True, "mode": "reinstall", "confirm_target": target}
+    with patch.object(executor, "environment_snapshot", return_value=env), patch.object(service, "Popen") as spawn:
+        with pytest.raises(dependencies.Uncheckable, match="список замен"):
+            updater.apply(payload)
+        spawn.assert_not_called()
+        queued = updater.apply({**payload, "confirm_replacements": changes})
+        assert "--immediate" not in spawn.call_args.args[0]
+        plan = json.loads((Path(queued["directory"]) / "plan.json").read_text())
+        assert plan["execution_mode"] == "offline"
+        with pytest.raises(dependencies.Uncheckable, match="остановки"):
+            executor.validate_plan({**plan, "execution_mode": "online"})
+
+
+def test_conflict_diagnostics_and_compatible_update(repository, tmp_path, pip_dry_run):
+    """Offer the newest locally satisfied ancestor without authorizing the conflicting tip."""
+    from io import BytesIO
+
+    _, installed, commit = repository
+    before = planner.git(installed, "rev-parse", "HEAD")
+    commit({"node.py": "older"})
+    candidate = commit({"pyproject.toml": '[project]\nversion = "0.7.11"\ndependencies = ["demo>=1"]'})
+    commit({"pyproject.toml": '[project]\nversion = "0.7.12"\ndependencies = ["missing>=3"]'})
+    latest = commit({"requirements.txt": "demo>=2\n"})
+    peer = installed.parent / "other"
+    peer.mkdir()
+    (peer / "importer.py").write_text("try:\n    from alexz_fixture_sdk import Client\nexcept (ImportError, TypeError):\n    Client = None\n")
+    env = snapshot({"demo": {**package("1"), "upgradeable": True},
+                    "alexz-fixture-sdk": package("4", ["demo<2"]),
+                    "consumer": package("1", ["alexz-fixture-sdk>=2"])})
+    env["module_dirs"] = [str(installed), str(peer)]
+    cache = ResolutionCache()
+    for _ in range(2):
+        report = planner.analyze_batch({"demo": installed}, env, resolution_cache=cache)
+        item = report["results"][0]
+        assert report["batch_count"] == 0 and item["status"] == "risk"
+        assert item["target"] == latest and item["before"] == before
+        assert item["conflict"]["consumers"] == ["consumer"]
+        assert item["conflict"]["imports"] == [{"path": "other/importer.py", "line": 2, "guarded": True}]
+        assert item["compatible"]["target"] == candidate
+        assert item["compatible"]["version"] == "0.7.11"
+    assert not pip_dry_run.calls
+    updater = service.UpdateService(lambda: [installed.parent], tmp_path / "project")
+    updater.plan = {**report, "id": "job", "expires_at": time.time() + 60, "fingerprint": env["fingerprint"]}
+    updater.state.update(phase="ready", plan=updater.public_plan(updater.plan))
+    assert set(updater.state["plan"]["results"][0]["compatible"]) == {"version", "target"}
+    payload = {"plan_id": "job", "module": "demo", "confirmed": True, "mode": "compatible"}
+    with patch.object(executor, "environment_snapshot", return_value=env), patch.object(service, "Popen") as spawn:
+        for invalid in ({}, {"confirm_target": latest}, {"module": None}, {"mode": "checked"}):
+            with pytest.raises(dependencies.Uncheckable):
+                updater.apply({**payload, **invalid})
+        spawn.assert_not_called()
+        queued = updater.apply({**payload, "confirm_target": candidate})
+        directory = Path(queued["directory"])
+        job = json.loads((directory / "plan.json").read_text())
+        assert job["modules"][0]["target"] == candidate and not job["report"]["install"]
+        with pytest.raises(dependencies.Uncheckable):
+            executor.validate_plan({**job, "confirm_target": latest})
+        with patch.object(executor.urllib.request, "urlopen", side_effect=lambda *a, **kw: BytesIO(
+                b'{"queue_running":[],"queue_pending":[]}')):
+            executor.wait_and_execute(directory / "plan.json", os.getpid(), immediate=True)
+    with patch.object(service, "environment_snapshot", return_value=env):
+        state = updater.status()
+    assert planner.git(installed, "rev-parse", "HEAD") == candidate
+    assert state["restart_required_modules"] == ["demo"]
+    remaining = state["plan"]["results"][0]
+    assert remaining["before"] == candidate and remaining["target"] == latest
+    assert remaining["status"] == "risk" and "compatible" not in remaining
+
+
+def test_import_diagnostics_never_execute_code(tmp_path):
+    """Count direct imports, ignore strings and flag re-raising handlers conservatively."""
+    from module_updates.diagnostics import usage
+
+    (tmp_path / "node.py").write_text(
+        "raise RuntimeError('must never execute')\nimport alexz_fixture_sdk as sdk\n"
+        "try:\n    import alexz_fixture_sdk.inner\nexcept ImportError:\n    raise\n"
+        "text = 'import alexz_fixture_sdk'\nfrom .alexz_fixture_sdk import relative\n")
+    result = usage(snapshot(), "alexz-fixture-sdk", [tmp_path])
+    assert [(entry["line"], entry["guarded"]) for entry in result["imports"]] == [(2, False), (4, False)]
+
+
+def test_compatible_search_excludes_install_scripts(repository):
+    """Skip intermediate commits that alter install scripts even with satisfied requirements."""
+    _, installed, commit = repository
+    commit({"install.py": "raise RuntimeError()"})
+    commit({"requirements.txt": "demo>=2\n"})
+    result = planner.analyze_batch({"demo": installed}, snapshot({"demo": package("1")}))
+    assert result["results"][0]["status"] == "risk"
+    assert "compatible" not in result["results"][0]

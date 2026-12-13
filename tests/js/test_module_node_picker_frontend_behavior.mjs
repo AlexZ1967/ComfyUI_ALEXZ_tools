@@ -12,6 +12,7 @@
  */
 
 import assert from "node:assert/strict";
+import { formatModuleOption, moduleBadgesFromModuleEntry } from "../../web/ui/module_node_picker_formatters.js";
 
 import {
     centerNodeInCanvas,
@@ -594,6 +595,12 @@ async function testComfyReleaseCheckDegradedUsesNeutralWarningText() {
 
 async function main() {
     const tests = [
+        ["exclusive update badges", () => {
+            assert.equal(formatModuleOption("Demo", 2, { updatedBetweenRuns: true, hasRemoteUpdate: true }), "🟥 Demo (2)");
+            assert.equal(formatModuleOption("Demo", 2, { updatedBetweenRuns: true, hasUnknownUpdate: true }), "🟨 Demo (2)");
+            assert.equal(formatModuleOption("Demo", 2, { updatedBetweenRuns: true }), "✅ Demo (2)");
+            assert.equal(formatModuleOption("Demo", 2, moduleBadgesFromModuleEntry({ new_module_between_runs: true })), "Demo (2)");
+        }],
         ["custom sidebar mount isolation", testCustomSidebarMountIsolation],
         ["sidebar isolation registration lifecycle", testSidebarIsolationRegistrationLifecycle],
         ["shared sidebar preserves foreign renderer", testSharedSidebarPreservesForeignRenderer],
