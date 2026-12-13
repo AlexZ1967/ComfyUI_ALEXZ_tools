@@ -1,6 +1,6 @@
 # ALEXZ_tools (Custom Nodes for ComfyUI)
 
-Version: 0.44.0
+Version: 0.45.0
 
 ## Overview
 Набор кастомных нод для ComfyUI: подготовка под Qwen Outpaint, выравнивание оверлея, цветокоррекция по референсу, инструменты анализа изображений и видео, генерация QR-кода, Module Node Picker и отображение/сохранение JSON. Silent Film вынесен в отдельный пакет.
